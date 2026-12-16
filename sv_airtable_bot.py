@@ -2,7 +2,7 @@ import os
 import json
 import re
 from datetime import datetime, timezone, timedelta
-from urllib.parse import quote, urlparse, urljoin
+from urllib.parse import quote, urlparse, urljoin, parse_qs
 
 import time
 
@@ -184,7 +184,14 @@ def normalize_url(url: str) -> str:
     if not url:
         return ""
     parsed = urlparse(url.strip())
-    return f"{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip('/')
+    # YouTube: the video id lives in ?v=..., otherwise all videos look like one URL
+    if "youtube.com" in netloc and path == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+        if video_id:
+            return f"youtube.com/watch?v={video_id}"
+    return f"{netloc}{path}"
 
 
 def get_domain(url: str) -> str:
@@ -336,7 +343,7 @@ EVERGREEN_TABLE_NAME = os.environ.get("AIRTABLE_EVERGREEN_TABLE_NAME", "Evergree
 def fetch_sources_from_airtable():
     """
     Read active sources from the Airtable 'Sources' table.
-    Returns (rss_feeds, source_pages) or None if it can't be read, so callers
+    Returns (rss_feeds, source_pages, youtube_sources) or None if it can't be read, so callers
     fall back to the built-in lists.
     """
     if not (AIRTABLE_API_KEY and AIRTABLE_BASE_ID):
@@ -348,6 +355,7 @@ def fetch_sources_from_airtable():
 
     rss_feeds = []
     source_pages = []
+    youtube_sources = []
     offset = None
 
     try:
@@ -378,14 +386,19 @@ def fetch_sources_from_airtable():
                     rss_feeds.append(source_url)
                 elif fetch_type in ("page", "press page"):
                     source_pages.append({"name": source_name, "url": source_url})
-                # youtube / instagram / manual are skipped for now
+                elif fetch_type == "youtube":
+                    youtube_sources.append({"name": source_name, "url": source_url})
+                # instagram / manual are skipped for now
 
             offset = data.get("offset")
             if not offset:
                 break
 
-        print(f"Sources from Airtable: {len(rss_feeds)} RSS, {len(source_pages)} pages")
-        return rss_feeds, source_pages
+        print(
+            f"Sources from Airtable: {len(rss_feeds)} RSS, {len(source_pages)} pages, "
+            f"{len(youtube_sources)} YouTube"
+        )
+        return rss_feeds, source_pages, youtube_sources
 
     except Exception as error:
         print("Sources table read error:", error)
@@ -522,12 +535,214 @@ def fetch_page_articles(source_pages: list[dict]) -> list[dict]:
     return page_articles
 
 
+# ---------- YouTube sources (Fetch Type = youtube in the Sources table) ----------
+
+YOUTUBE_MAX_PER_CHANNEL = 2      # newest videos taken from each channel
+YOUTUBE_MAX_TOTAL = 6            # YouTube candidates per run, in total
+YOUTUBE_MAX_AGE_DAYS = 14        # older videos are not news
+YOUTUBE_TRANSCRIPT_CHARS = 6000  # how much of the transcript goes to the card prompt
+YOUTUBE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def is_youtube_link(url: str) -> bool:
+    return bool(re.search(r"(youtube\.com/(watch|shorts/)|youtu\.be/)", url or ""))
+
+
+def youtube_feed_url(source_url: str):
+    """Turn any channel / playlist link into YouTube's own RSS feed URL."""
+    url = source_url.strip()
+    if "feeds/videos.xml" in url:
+        return url
+
+    match = re.search(r"youtube\.com/channel/(UC[\w-]{22})", url)
+    if match:
+        return f"https://www.youtube.com/feeds/videos.xml?channel_id={match.group(1)}"
+
+    match = re.search(r"[?&]list=([\w-]+)", url)
+    if match:
+        return f"https://www.youtube.com/feeds/videos.xml?playlist_id={match.group(1)}"
+
+    # @handle, /c/name, /user/name -> find the channel id on the channel page
+    try:
+        page = requests.get(url, headers=YOUTUBE_HEADERS, cookies={"CONSENT": "YES+1"}, timeout=20)
+        for pattern in (
+            r'<link rel="canonical" href="https://www\.youtube\.com/channel/(UC[\w-]{22})"',
+            r'"externalId":"(UC[\w-]{22})"',
+            r'"channelId":"(UC[\w-]{22})"',
+        ):
+            match = re.search(pattern, page.text)
+            if match:
+                return f"https://www.youtube.com/feeds/videos.xml?channel_id={match.group(1)}"
+    except Exception as error:
+        print(f"YouTube channel page error for {url}: {error}")
+
+    return None
+
+
+def fetch_youtube_articles(youtube_sources: list[dict]) -> list[dict]:
+    """Newest videos from YouTube channels, as regular candidates (title + description)."""
+    if not youtube_sources:
+        return []
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=YOUTUBE_MAX_AGE_DAYS)
+    items = []
+
+    for source in youtube_sources:
+        feed_url = youtube_feed_url(source["url"])
+        if not feed_url:
+            print(f"YouTube: could not find channel for {source['url']}")
+            continue
+
+        try:
+            response = requests.get(feed_url, headers=YOUTUBE_HEADERS, timeout=20)
+            feed = feedparser.parse(response.content)
+        except Exception as error:
+            print(f"YouTube feed error for {source['url']}: {error}")
+            continue
+
+        channel = feed.feed.get("title") or source["name"]
+        taken = 0
+
+        for entry in feed.entries:
+            title = clean_html(entry.get("title", "")).strip()
+            link = entry.get("link", "").strip()
+            if not title or not link:
+                continue
+
+            published = entry.get("published_parsed")
+            published_at = datetime(*published[:6], tzinfo=timezone.utc) if published else None
+            if published_at and published_at < cutoff:
+                continue
+
+            description = entry.get("summary") or entry.get("media_description") or ""
+            items.append(
+                {
+                    "source": f"YouTube: {channel}",
+                    "title": title,
+                    "summary": clean_html(description).strip()[:900],
+                    "link": link,
+                    "role": source_role(link),
+                    "_published": published_at or cutoff,
+                }
+            )
+            taken += 1
+            if taken >= YOUTUBE_MAX_PER_CHANNEL:
+                break
+
+    items.sort(key=lambda item: item["_published"], reverse=True)
+    items = items[:YOUTUBE_MAX_TOTAL]
+    for item in items:
+        item.pop("_published", None)
+
+    print(f"YouTube candidates: {len(items)} from {len(youtube_sources)} channel(s)")
+    return items
+
+
+def interleave(base: list[dict], extra: list[dict], every: int = 4) -> list[dict]:
+    """Mix extra items into base (one after every N) so they reach the first 30 candidates."""
+    if not extra:
+        return base
+    mixed = []
+    extra_iter = iter(extra)
+    for index, item in enumerate(base, start=1):
+        mixed.append(item)
+        if index % every == 0:
+            nxt = next(extra_iter, None)
+            if nxt:
+                mixed.append(nxt)
+    mixed.extend(extra_iter)
+    return mixed
+
+
+def vtt_to_text(raw: str) -> str:
+    """Subtitles (VTT) -> plain text without timestamps and repeated lines."""
+    lines, last = [], None
+    for line in raw.splitlines():
+        line = line.strip()
+        if (not line or line == "WEBVTT" or "-->" in line
+                or line.startswith(("Kind:", "Language:", "NOTE", "STYLE"))):
+            continue
+        line = re.sub(r"<[^>]+>", "", line)
+        line = line.replace("&nbsp;", " ").replace("&amp;", "&").replace("&#39;", "'").replace("&quot;", '"')
+        line = re.sub(r"\s+", " ", line).strip()
+        if not line or line == last:
+            continue
+        if last and line.startswith(last) and lines and lines[-1] == last:
+            lines[-1] = line
+        else:
+            lines.append(line)
+        last = line
+    return " ".join(lines)
+
+
+def fetch_youtube_transcript(url: str) -> str:
+    """
+    Best effort: subtitles of the selected YouTube video via yt-dlp.
+    YouTube often blocks GitHub servers — then we just keep the description.
+    """
+    try:
+        import yt_dlp
+    except ImportError:
+        print("Transcript: yt-dlp not installed — using the video description only.")
+        return ""
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "noplaylist": True,
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
+            auto = info.get("automatic_captions") or {}
+            orig = (info.get("language") or "").split("-")[0]
+
+            # human subtitles first, then auto captions in the ORIGINAL language
+            # (not YouTube's machine translations or auto-dubs)
+            tracks = []
+            for lang in [orig, "en", "ru"]:
+                if not lang:
+                    continue
+                tracks += [v for k, v in manual.items() if k == lang or k.startswith(lang + "-")]
+            if orig:
+                tracks += [auto[k] for k in (f"{orig}-orig", orig) if k in auto]
+            orig_keys = [k for k in auto if k.endswith("-orig")]
+            if len(orig_keys) == 1:
+                tracks.append(auto[orig_keys[0]])
+
+            for formats in tracks:
+                vtt = next((f for f in formats if f.get("ext") == "vtt"), None)
+                if not vtt:
+                    continue
+                raw = ydl.urlopen(vtt["url"]).read().decode("utf-8", "ignore")
+                text = vtt_to_text(raw)
+                if text:
+                    print(f"Transcript: {len(text)} chars (cut to {YOUTUBE_TRANSCRIPT_CHARS})")
+                    return text[:YOUTUBE_TRANSCRIPT_CHARS]
+
+        print("Transcript: no subtitles on this video — using the description only.")
+    except Exception as error:
+        print("Transcript unavailable (YouTube may block GitHub servers):", str(error)[:300])
+
+    return ""
+
+
 def fetch_articles() -> list[dict]:
     articles = []
 
     sources = fetch_sources_from_airtable()
+    youtube_sources = sources[2] if sources is not None else []
     if sources is not None and (sources[0] or sources[1]):
-        rss_feeds, source_pages = sources
+        rss_feeds, source_pages = sources[0], sources[1]
         print("Using sources from the Airtable Sources table.")
     else:
         rss_feeds, source_pages = RSS_FEEDS, SOURCE_PAGES
@@ -560,6 +775,7 @@ def fetch_articles() -> list[dict]:
             print(f"RSS error for {feed_url}: {error}")
 
     articles.extend(fetch_page_articles(source_pages))
+    articles = interleave(articles, fetch_youtube_articles(youtube_sources))
 
     seen = set()
     unique_articles = []
@@ -1044,7 +1260,17 @@ def generate_card(selected: dict) -> dict:
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     # Полный текст статьи: без него автор пишет по двум строкам из RSS
     # и заполняет пустоту абстракциями.
-    source_text = fetch_article_text(selected.get("link", "")) if selected.get("link") else ""
+    link = selected.get("link", "")
+    if link and is_youtube_link(link):
+        # Видео: вместо текста статьи — описание и расшифровка (если YouTube её отдаст).
+        transcript = fetch_youtube_transcript(link)
+        source_text = (
+            f"ОПИСАНИЕ ВИДЕО:\n{selected.get('summary', '')}\n\n"
+            "РАСШИФРОВКА ВИДЕО (фрагмент; это фактура, а не текст для пересказа — "
+            "из чужих слов максимум одна короткая цитата):\n" + transcript
+        ) if transcript else ""
+    else:
+        source_text = fetch_article_text(link) if link else ""
 
     system_prompt = """
 Ты — редактор экспертного fashion-медиа @sv_fashionacademy.

@@ -4,6 +4,10 @@
 
 1. `sv_airtable_bot.py`
    - Collects fashion news from RSS_FEEDS and SOURCE_PAGES.
+   - Also YouTube channels: rows in Airtable `Sources` with `Fetch Type = YouTube`
+     (any channel link). Newest videos (≤14 days, max 6 per run) are mixed into the
+     candidates; for a chosen video the bot tries to add its transcript via yt-dlp
+     (YouTube may block GitHub servers — then the video description is used).
    - Uses Claude to select one editorial topic.
    - Creates a Content Inbox card through Airtable webhook.
    - Output status: `Needs Review`.

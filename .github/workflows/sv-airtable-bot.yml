@@ -23,6 +23,8 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
+          # YouTube sources: subtitles of the chosen video (best effort)
+          pip install -U --pre "yt-dlp[default]" deno
 
       - name: Run SV Airtable Bot
         env:
