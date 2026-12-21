@@ -135,23 +135,26 @@ def _group_paragraphs(units: Sequence[Tuple[str, int]]) -> List[str]:
 
 
 class _Metrics:
-    def __init__(self, units, size):
+    def __init__(self, units, size, max_w=MAX_TEXT_W, leading=1.45, gap=0.55):
         self.units = units
+        self.max_w = max_w
         self.font = _font(FONT_REGULAR, size)
-        self.line_h = int(size * 1.45)
-        self.gap = int(self.line_h * 0.55)
+        self.line_h = int(size * leading)
+        self.gap = int(self.line_h * gap)
         self._cache: Dict[Tuple[int, int], int] = {}
 
     def height(self, i: int, j: int) -> int:
         key = (i, j)
         if key not in self._cache:
             paragraphs = _group_paragraphs(self.units[i:j])
-            lines = sum(len(_wrap(p, self.font)) for p in paragraphs)
+            lines = sum(len(_wrap(p, self.font, self.max_w)) for p in paragraphs)
             self._cache[key] = lines * self.line_h + max(0, len(paragraphs) - 1) * self.gap
         return self._cache[key]
 
 
-def _best_partition(metrics: _Metrics, k: int, capacity: int) -> Optional[List[int]]:
+def _best_partition(
+    metrics: _Metrics, k: int, capacity: int
+) -> Optional[List[int]]:
     """
     Разбить единицы на k карточек подряд так, чтобы всё влезло и карточки
     были заполнены ровно (около 90% высоты; последняя может быть короче).
@@ -500,4 +503,181 @@ def render_post_carousel(
     inline_photos = sum(1 for kind, _ in order if kind == "photo")
     print(f"[post_layout] {total} slides (text {len(text_slides)}, body {size}px, palette {palette}, "
           f"cover {'photo' if cover_photo else 'text'}, inline photos {inline_photos})")
+    return paths
+
+
+# ---------------------------------------------------------------------------
+# Формат «Post Text»: классическая карточка (дизайн июля 2026)
+# ---------------------------------------------------------------------------
+#
+# Заголовок ПРОПИСНЫМИ и начало текста — вместе на первой
+# карточке. Владелец вернул этот вид 21.12.2026: отдельная обложка с
+# одним заголовком для текстового формата ему не подошла. Геометрия — из
+# прежней render_all_post_slides(), но карточки делятся по целым предложениям.
+
+CLASSIC_LEFT, CLASSIC_RIGHT = 128, 96
+CLASSIC_TOP, CLASSIC_BOTTOM = 200, H - 118
+CLASSIC_W = W - CLASSIC_LEFT - CLASSIC_RIGHT
+CLASSIC_SIZES = (47, 46, 45, 44, 43)          # разница на глаз не видна
+CLASSIC_SMALL_SIZES = (41, 39, 37, 35, 33, 31, 28)  # только для длинных текстов
+CLASSIC_TITLE_MAX = 140
+
+
+def _classic_title_body(title: str, body: str) -> Tuple[str, str]:
+    """Если «заголовок» — целый абзац, прописными идёт только его первая фраза."""
+    title, body = strip_emoji(title), strip_emoji(body)
+    if len(title) > CLASSIC_TITLE_MAX:
+        head, *rest = _SENT_SPLIT_RE.split(title, maxsplit=1)
+        if rest:
+            return head.strip(), (rest[0].strip() + "\n\n" + body).strip()
+    return title, body
+
+
+def _classic_spans(metrics: _Metrics, capacity: int, first_extra: int):
+    """
+    Для каждого предложения i — куда может дотянуться карточка, начатая с него:
+    [(j, высота), ...], и цена разрыва перед i. Считается один раз на кегль.
+    """
+    if getattr(metrics, "spans", None):
+        return metrics.spans
+    n, line = len(metrics.units), metrics.line_h
+    spans = []
+    for i in range(n):
+        reach = []
+        for j in range(i + 1, n + 1):
+            h = metrics.height(i, j) + (0 if i else first_extra)
+            if h > capacity:
+                break
+            reach.append((j, h))
+        spans.append(reach)
+
+    # Между абзацами рвать можно свободно, внутри абзаца — нежелательно,
+    # а оторвать от абзаца одну-две строки — совсем плохо.
+    pids = [pid for _, pid in metrics.units]
+    breaks = [0.0] * n
+    for i in range(1, n):
+        if pids[i] == pids[i - 1]:
+            before = metrics.height(pids.index(pids[i]), i)
+            after = metrics.height(i, n - pids[::-1].index(pids[i]))
+            breaks[i] = 12.0 if min(before, after) <= 2 * line else 1.0
+    metrics.spans = (spans, breaks)
+    return metrics.spans
+
+
+def _even_partition(metrics: _Metrics, k: int, capacity: int, first_extra: int):
+    """
+    Разбить текст на k карточек одинаковой плотности: все, кроме последней,
+    как можно ближе к одной высоте; последняя — не длиннее остальных.
+    Предложения не рвутся. Возвращает (штраф в строках, начала карточек).
+    """
+    n, line = len(metrics.units), metrics.line_h
+    spans, breaks = _classic_spans(metrics, capacity, first_extra)
+    best = None
+    for target in range(int(capacity * 0.72), capacity + 1, max(1, line // 2)):
+        row = {0: (0.0, [])}
+        for s in range(1, k + 1):
+            nxt = {}
+            for i, (cost, starts) in row.items():
+                for j, h in spans[i]:
+                    if (j == n) != (s == k):
+                        continue
+                    diff = (h - target) / line
+                    if s == k:
+                        # Последняя короче — нормально; длиннее или совсем
+                        # огрызок в пару строк — нет.
+                        diff = max(0.0, diff, 4 - h / line)
+                    total = cost + diff ** 2 + breaks[i]
+                    if j not in nxt or total < nxt[j][0]:
+                        nxt[j] = (total, starts + [i])
+            row = nxt
+        if n in row and (best is None or row[n][0] < best[0]):
+            best = row[n]
+    return best
+
+
+def plan_classic_post(title: str, body: str) -> Dict:
+    """
+    Кегль и разбиение. Из близких кеглей берётся тот, при котором карточки
+    выходят ровнее всего; мелкие — только если текст иначе не помещается.
+    """
+    title, body = _classic_title_body(title, body)
+    units = split_units(body)
+    if not units:
+        raise ValueError("Пустой текст поста.")
+    capacity = CLASSIC_BOTTOM - CLASSIC_TOP
+    best = None
+
+    for size in CLASSIC_SIZES + CLASSIC_SMALL_SIZES:
+        if best and size not in CLASSIC_SIZES:
+            break
+        title_font = _font(FONT_BOLD, size + 15)
+        title_line_h = int((size + 15) * 1.22)
+        title_lines = _wrap(title.upper(), title_font, CLASSIC_W)
+        # Пустая строка между заголовком и текстом.
+        title_h = (len(title_lines) + 1) * title_line_h if title_lines else 0
+        metrics = _Metrics(units, size, CLASSIC_W, leading=1.42, gap=1.0)
+        for k in range(1, TARGET_MAX_SLIDES + 1):
+            found = _even_partition(metrics, k, capacity, title_h)
+            if not found:
+                continue
+            # Полбалла за каждый пиксель меньше исходного кегля.
+            cost = found[0] + (CLASSIC_SIZES[0] - size) * 0.5
+            if best and cost >= best["cost"]:
+                continue
+            bounds = found[1] + [len(units)]
+            best = {
+                "cost": cost, "size": size, "metrics": metrics,
+                "title_lines": title_lines, "title_font": title_font,
+                "title_line_h": title_line_h, "title_h": title_h,
+                "slides": [_group_paragraphs(units[bounds[t]:bounds[t + 1]]) for t in range(k)],
+            }
+    if not best:
+        raise ValueError(f"Текст не помещается в {TARGET_MAX_SLIDES} карточек.")
+    return best
+
+
+def render_classic_text_post(
+    out_dir, title: str, body: str, palette: str = "green",
+    brand: str = "SV FASHION MEDIA",
+) -> List[str]:
+    """Собрать карточки формата «Post Text». Возвращает пути к PNG по порядку."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bg, fg = PALETTES.get(palette, PALETTES["green"])
+    plan = plan_classic_post(title, body)
+    metrics, slides = plan["metrics"], plan["slides"]
+    paths = []
+
+    for n, paragraphs in enumerate(slides, start=1):
+        img = Image.new("RGB", (W, H), bg)
+        draw = ImageDraw.Draw(img)
+        draw.text((CLASSIC_LEFT, 74), brand, font=_font(FONT_BOLD, 26), fill=fg)
+        draw.line([(CLASSIC_LEFT, 122), (CLASSIC_LEFT + 120, 122)], fill=fg, width=2)
+
+        wrapped = [_wrap(p, metrics.font, CLASSIC_W) for p in paragraphs]
+        block = sum(map(len, wrapped)) * metrics.line_h + (len(wrapped) - 1) * metrics.gap
+        if n == 1:
+            block += plan["title_h"]
+        y = CLASSIC_TOP + max(0, (CLASSIC_BOTTOM - CLASSIC_TOP - block) // 2)
+
+        if n == 1 and plan["title_lines"]:
+            for line in plan["title_lines"]:
+                draw.text((CLASSIC_LEFT, y), line, font=plan["title_font"], fill=fg)
+                y += plan["title_line_h"]
+            y += plan["title_line_h"]
+        for index, lines in enumerate(wrapped):
+            if index:
+                y += metrics.gap
+            for line in lines:
+                draw.text((CLASSIC_LEFT, y), line, font=metrics.font, fill=fg)
+                y += metrics.line_h
+
+        draw.text((CLASSIC_LEFT, H - 74), f"{n:02d}/{len(slides):02d}",
+                  font=_font(FONT_REGULAR, 24), fill=_muted(fg, bg))
+        path = out_dir / f"post_slide_{n:02d}.png"
+        img.save(path, format="PNG")
+        paths.append(str(path))
+
+    print(f"[post_layout] classic text post: {len(slides)} slides, body {plan['size']}px, "
+          f"palette {palette}")
     return paths
