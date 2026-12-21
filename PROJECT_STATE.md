@@ -46,6 +46,16 @@
    - Deliberately separate from the rest: own status, own workflow, own script,
      so it cannot break posts, carousels or reels.
 
+6. `telegram_channel_mirror.py` — дубль в Telegram-канал @yudashkin_academy.
+   - Берёт из Buffer ВЫШЕДШИЕ посты Instagram (не черновики): первый слайд +
+     весь текст одним сообщением, хвост хэштегов убирается. Рилсы и сторис
+     не дублируются.
+   - Запускается шагом внутри `telegram-bridge-bot.yml`, раз в полчаса.
+   - Журнал — таблица Airtable `Telegram канал`; по ней же защита от повторов.
+   - Посты старше 24 часов не отправляет.
+   - Проверка: `python tools/test_channel_mirror.py`; проба в личку —
+     workflow `Channel Mirror Test`.
+
 ## Перестройка 2026-10-18 (общие модули)
 
 - `editorial_rules.py` — правила понятности для русскоязычной аудитории и
