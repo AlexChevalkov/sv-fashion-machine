@@ -153,16 +153,13 @@ class _Metrics:
 
 
 def _best_partition(
-    metrics: _Metrics, k: int, capacity: int, first_extra: int = 0,
-    even: bool = False,
+    metrics: _Metrics, k: int, capacity: int
 ) -> Optional[List[int]]:
     """
     Разбить единицы на k карточек подряд так, чтобы всё влезло и карточки
     были заполнены ровно (около 90% высоты; последняя может быть короче).
     Разрыв абзаца между карточками штрафуется — абзац стараемся держать
-    целым. first_extra — высота, занятая на первой карточке заголовком.
-    even — ровнять карточки по среднему заполнению и сильнее беречь абзацы.
-    Возвращает индексы начал карточек.
+    целым. Возвращает индексы начал карточек.
     """
     n = len(metrics.units)
     if k > n:
@@ -170,12 +167,9 @@ def _best_partition(
     INF = float("inf")
     target = capacity * 0.9
     last_min = capacity * 0.4
-    mid_penalty = (capacity * (0.6 if even else 0.3)) ** 2
-    mean = (metrics.height(0, n) + first_extra) / k
+    mid_penalty = (capacity * 0.3) ** 2
 
     def slide_cost(h: int, is_last: bool) -> float:
-        if even:
-            return (h - mean) ** 2
         if is_last:
             # одинокая фраза на последней карточке выглядит как ошибка вёрстки
             return 2.5 * max(0.0, last_min - h) ** 2
@@ -192,7 +186,7 @@ def _best_partition(
                 prev = dp[s - 1][i]
                 if prev == INF:
                     continue
-                h = metrics.height(i, j) + (first_extra if s == 1 else 0)
+                h = metrics.height(i, j)
                 if h > capacity:
                     continue
                 mid = mid_penalty if (i > 0 and metrics.units[i][1] == metrics.units[i - 1][1]) else 0.0
@@ -516,17 +510,17 @@ def render_post_carousel(
 # Формат «Post Text»: классическая карточка (дизайн июля 2026)
 # ---------------------------------------------------------------------------
 #
-# Заголовок ПРОПИСНЫМИ и начало текста — вместе на первой карточке, фон
-# тёмно-зелёный. Владелец вернул этот вид 21.12.2026: отдельная обложка с
+# Заголовок ПРОПИСНЫМИ и начало текста — вместе на первой
+# карточке. Владелец вернул этот вид 21.12.2026: отдельная обложка с
 # одним заголовком для текстового формата ему не подошла. Геометрия — из
 # прежней render_all_post_slides(), но карточки делятся по целым предложениям.
 
 CLASSIC_LEFT, CLASSIC_RIGHT = 128, 96
 CLASSIC_TOP, CLASSIC_BOTTOM = 200, H - 118
 CLASSIC_W = W - CLASSIC_LEFT - CLASSIC_RIGHT
-CLASSIC_SIZES = (47, 43, 39, 35, 31, 28)
+CLASSIC_SIZES = (47, 46, 45, 44, 43)          # разница на глаз не видна
+CLASSIC_SMALL_SIZES = (41, 39, 37, 35, 33, 31, 28)  # только для длинных текстов
 CLASSIC_TITLE_MAX = 140
-CLASSIC_MIN_SLIDES = 5
 
 
 def _classic_title_body(title: str, body: str) -> Tuple[str, str]:
@@ -539,48 +533,107 @@ def _classic_title_body(title: str, body: str) -> Tuple[str, str]:
     return title, body
 
 
+def _classic_spans(metrics: _Metrics, capacity: int, first_extra: int):
+    """
+    Для каждого предложения i — куда может дотянуться карточка, начатая с него:
+    [(j, высота), ...], и цена разрыва перед i. Считается один раз на кегль.
+    """
+    if getattr(metrics, "spans", None):
+        return metrics.spans
+    n, line = len(metrics.units), metrics.line_h
+    spans = []
+    for i in range(n):
+        reach = []
+        for j in range(i + 1, n + 1):
+            h = metrics.height(i, j) + (0 if i else first_extra)
+            if h > capacity:
+                break
+            reach.append((j, h))
+        spans.append(reach)
+
+    # Между абзацами рвать можно свободно, внутри абзаца — нежелательно,
+    # а оторвать от абзаца одну-две строки — совсем плохо.
+    pids = [pid for _, pid in metrics.units]
+    breaks = [0.0] * n
+    for i in range(1, n):
+        if pids[i] == pids[i - 1]:
+            before = metrics.height(pids.index(pids[i]), i)
+            after = metrics.height(i, n - pids[::-1].index(pids[i]))
+            breaks[i] = 12.0 if min(before, after) <= 2 * line else 1.0
+    metrics.spans = (spans, breaks)
+    return metrics.spans
+
+
+def _even_partition(metrics: _Metrics, k: int, capacity: int, first_extra: int):
+    """
+    Разбить текст на k карточек одинаковой плотности: все, кроме последней,
+    как можно ближе к одной высоте; последняя — не длиннее остальных.
+    Предложения не рвутся. Возвращает (штраф в строках, начала карточек).
+    """
+    n, line = len(metrics.units), metrics.line_h
+    spans, breaks = _classic_spans(metrics, capacity, first_extra)
+    best = None
+    for target in range(int(capacity * 0.72), capacity + 1, max(1, line // 2)):
+        row = {0: (0.0, [])}
+        for s in range(1, k + 1):
+            nxt = {}
+            for i, (cost, starts) in row.items():
+                for j, h in spans[i]:
+                    if (j == n) != (s == k):
+                        continue
+                    diff = (h - target) / line
+                    if s == k:
+                        # Последняя короче — нормально; длиннее или совсем
+                        # огрызок в пару строк — нет.
+                        diff = max(0.0, diff, 4 - h / line)
+                    total = cost + diff ** 2 + breaks[i]
+                    if j not in nxt or total < nxt[j][0]:
+                        nxt[j] = (total, starts + [i])
+            row = nxt
+        if n in row and (best is None or row[n][0] < best[0]):
+            best = row[n]
+    return best
+
+
 def plan_classic_post(title: str, body: str) -> Dict:
-    """Кегль и разбиение: самый крупный кегль, при котором выходит 3–7 карточек."""
+    """
+    Кегль и разбиение. Из близких кеглей берётся тот, при котором карточки
+    выходят ровнее всего; мелкие — только если текст иначе не помещается.
+    """
     title, body = _classic_title_body(title, body)
     units = split_units(body)
+    if not units:
+        raise ValueError("Пустой текст поста.")
     capacity = CLASSIC_BOTTOM - CLASSIC_TOP
-    fallback = None
+    best = None
 
-    for size in CLASSIC_SIZES:
+    for size in CLASSIC_SIZES + CLASSIC_SMALL_SIZES:
+        if best and size not in CLASSIC_SIZES:
+            break
         title_font = _font(FONT_BOLD, size + 15)
         title_line_h = int((size + 15) * 1.22)
         title_lines = _wrap(title.upper(), title_font, CLASSIC_W)
         # Пустая строка между заголовком и текстом.
         title_h = (len(title_lines) + 1) * title_line_h if title_lines else 0
         metrics = _Metrics(units, size, CLASSIC_W, leading=1.42, gap=1.0)
-        plan = {"size": size, "title_lines": title_lines, "title_font": title_font,
-                "title_line_h": title_line_h, "title_h": title_h, "metrics": metrics}
-        for k in range(min(3, len(units)), TARGET_MAX_SLIDES + 1):
-            starts = _best_partition(metrics, k, capacity, title_h, even=True) if k else None
-            if starts is not None:
-                # Лучше всего в аккаунте работают 5–7 карточек: раскладываем
-                # шире, если ни одна при этом не останется полупустой.
-                for wider in range(CLASSIC_MIN_SLIDES, k, -1):
-                    alt = _best_partition(metrics, wider, capacity, title_h, even=True)
-                    if alt is None:
-                        continue
-                    edges = alt + [len(units)]
-                    heights = [metrics.height(edges[t], edges[t + 1]) for t in range(wider)]
-                    heights[0] += title_h
-                    if min(heights) >= capacity * 0.33:
-                        starts, k = alt, wider
-                        break
-                bounds = starts + [len(units)]
-                plan["slides"] = [
-                    _group_paragraphs(units[bounds[t]:bounds[t + 1]]) for t in range(k)
-                ]
-                return plan
-        fallback = plan
-
-    raise ValueError(
-        f"Текст не помещается в {TARGET_MAX_SLIDES} карточек даже кеглем {fallback['size']}."
-        if units else "Пустой текст поста."
-    )
+        for k in range(1, TARGET_MAX_SLIDES + 1):
+            found = _even_partition(metrics, k, capacity, title_h)
+            if not found:
+                continue
+            # Полбалла за каждый пиксель меньше исходного кегля.
+            cost = found[0] + (CLASSIC_SIZES[0] - size) * 0.5
+            if best and cost >= best["cost"]:
+                continue
+            bounds = found[1] + [len(units)]
+            best = {
+                "cost": cost, "size": size, "metrics": metrics,
+                "title_lines": title_lines, "title_font": title_font,
+                "title_line_h": title_line_h, "title_h": title_h,
+                "slides": [_group_paragraphs(units[bounds[t]:bounds[t + 1]]) for t in range(k)],
+            }
+    if not best:
+        raise ValueError(f"Текст не помещается в {TARGET_MAX_SLIDES} карточек.")
+    return best
 
 
 def render_classic_text_post(

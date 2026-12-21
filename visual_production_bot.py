@@ -3959,9 +3959,8 @@ def process_post_record(record: Dict[str, Any]) -> None:
                 print("Photo editor failed, rendering text-only:", repr(photo_error))
                 photos = []
 
-    post_color = safe_get(fields, "Post Color", "")
+    palette = pick_palette(safe_get(fields, "Post Color", ""), seed=record_id)
     if wants_photos:
-        palette = pick_palette(post_color, seed=record_id)
         slide_paths = render_post_carousel(
             slide_dir,
             title,
@@ -3971,11 +3970,7 @@ def process_post_record(record: Dict[str, Any]) -> None:
             brand=BRAND_NAME,
         )
     else:
-        # Текстовый формат: заголовок прописными и начало текста на первой
-        # карточке. Фон фирменный зелёный; другой — только если выбран явно.
-        palette = "green"
-        if post_color.strip().lower() not in ("", "авто"):
-            palette = pick_palette(post_color, seed=record_id)
+        # Текстовый формат: заголовок прописными и начало текста на первой карточке.
         slide_paths = render_classic_text_post(
             slide_dir, title, body, palette=palette, brand=BRAND_NAME,
         )
