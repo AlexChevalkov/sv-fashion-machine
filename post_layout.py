@@ -153,13 +153,15 @@ class _Metrics:
 
 
 def _best_partition(
-    metrics: _Metrics, k: int, capacity: int, first_extra: int = 0
+    metrics: _Metrics, k: int, capacity: int, first_extra: int = 0,
+    even: bool = False,
 ) -> Optional[List[int]]:
     """
     Разбить единицы на k карточек подряд так, чтобы всё влезло и карточки
     были заполнены ровно (около 90% высоты; последняя может быть короче).
     Разрыв абзаца между карточками штрафуется — абзац стараемся держать
     целым. first_extra — высота, занятая на первой карточке заголовком.
+    even — ровнять карточки по среднему заполнению и сильнее беречь абзацы.
     Возвращает индексы начал карточек.
     """
     n = len(metrics.units)
@@ -168,9 +170,12 @@ def _best_partition(
     INF = float("inf")
     target = capacity * 0.9
     last_min = capacity * 0.4
-    mid_penalty = (capacity * 0.3) ** 2
+    mid_penalty = (capacity * (0.6 if even else 0.3)) ** 2
+    mean = (metrics.height(0, n) + first_extra) / k
 
     def slide_cost(h: int, is_last: bool) -> float:
+        if even:
+            return (h - mean) ** 2
         if is_last:
             # одинокая фраза на последней карточке выглядит как ошибка вёрстки
             return 2.5 * max(0.0, last_min - h) ** 2
@@ -551,18 +556,18 @@ def plan_classic_post(title: str, body: str) -> Dict:
         plan = {"size": size, "title_lines": title_lines, "title_font": title_font,
                 "title_line_h": title_line_h, "title_h": title_h, "metrics": metrics}
         for k in range(min(3, len(units)), TARGET_MAX_SLIDES + 1):
-            starts = _best_partition(metrics, k, capacity, title_h) if k else None
+            starts = _best_partition(metrics, k, capacity, title_h, even=True) if k else None
             if starts is not None:
                 # Лучше всего в аккаунте работают 5–7 карточек: раскладываем
                 # шире, если ни одна при этом не останется полупустой.
                 for wider in range(CLASSIC_MIN_SLIDES, k, -1):
-                    alt = _best_partition(metrics, wider, capacity, title_h)
+                    alt = _best_partition(metrics, wider, capacity, title_h, even=True)
                     if alt is None:
                         continue
                     edges = alt + [len(units)]
                     heights = [metrics.height(edges[t], edges[t + 1]) for t in range(wider)]
                     heights[0] += title_h
-                    if min(heights) >= capacity * 0.4:
+                    if min(heights) >= capacity * 0.33:
                         starts, k = alt, wider
                         break
                 bounds = starts + [len(units)]
